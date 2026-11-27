@@ -6,6 +6,7 @@ Our segmentation code is developed on top of [MMSegmentation v0.27.0](https://gi
 
 <!-- TOC -->
 
+- [Robustness rebuttal](#robustness-rebuttal)
 - [Installation](#installation)
 - [Data Preparation](#data-preparation)
 - [Released Models](#released-models)
@@ -16,6 +17,115 @@ Our segmentation code is developed on top of [MMSegmentation v0.27.0](https://gi
 - [Export](#export)
 
 <!-- TOC -->
+
+## Robustness rebuttal
+
+This section is the WACV rebuttal on Mask2Former + InternImage-H. Every model is trained dense. At test time the original RGB image is sparsified with `SparsifyRGB` at 0.0, 0.1, ..., 0.9, and each checkpoint is scored on Cityscapes val, ACDC rain, fog, night, and snow, and Dark Zurich val. The wide table is [REBUTTAL_RESULTS.csv](REBUTTAL_RESULTS.csv).
+
+The base config for every setting is [configs/cityscapes/mask2former_internimage_h_1024x1024_80k_mapillary2cityscapes.py](configs/cityscapes/mask2former_internimage_h_1024x1024_80k_mapillary2cityscapes.py). The optimizer used here is AdamW at `1e-5`, layer decay 0.95, 80k iterations, crop 1024, batch size 1. Slurm scripts assume the `internimage` conda environment and this cluster's H100 partition `gpu-vram-94gb`. Dataset and checkpoint paths below are the ones these scripts use. Change them before running somewhere else.
+
+DCNv3 is built for compute capabilities 8.6 and 9.0 (`segmentation/ops_dcnv3/make.sh`). `FORCE_CUDA=1` lets `setup.py` compile the CUDA extension when the build machine has a CUDA toolkit but no visible GPU. The local CUDA 12.4 toolkit and MMCV rebuild trees under `ops_cuda_rebuttal/` are gitignored. The small checkers in that folder are tracked, and the training scripts call `ops_cuda_rebuttal/validate_cuda_extensions.py` before a job starts.
+
+### Our preprocessing settings
+
+These three train on the Cityscapes recipe in the base config and keep the best Cityscapes-val checkpoint.
+
+| Setting | `--preprocessing` | `--conventional_contrast_type` | `--depth` | Train script | Test script |
+| --- | --- | --- | --- | --- | --- |
+| Edge or frequency on RGB | `baseline` | `canny`, `sobel`, `sobel_per_channel`, `fourier_high_pass` | omitted | `train_baseline_rebuttal.sh` | `test_baseline_rebuttal.sh` |
+| Same operators after a learned front end | `black_white` or `color_opponency` | the four names above | `0` | `train_with_preprocessing_rebuttal.sh` | `test_with_preprocessing_rebuttal.sh` |
+| Color opponency alone | `color_opponency` | omitted | `0` | `train_color_opponency_isolated_rebuttal.sh` | `test_color_opponency_isolated_rebuttal.sh` |
+
+Array index order is seed, then preprocessing, then operator. Seeds are 0, 1, 2.
+
+```bash
+cd segmentation
+sbatch train_baseline_rebuttal.sh
+sbatch train_with_preprocessing_rebuttal.sh
+sbatch train_color_opponency_isolated_rebuttal.sh
+```
+
+`train_baseline_rebuttal.sh` submits array tasks 1-11. Task 0 would be baseline Canny, seed 0, and that run was already finished when the array was narrowed. The other two scripts submit their full arrays.
+
+A single training command looks like this:
+
+```bash
+python train.py configs/cityscapes/mask2former_internimage_h_1024x1024_80k_mapillary2cityscapes.py \
+    --work-dir work_dirs/baseline/canny/seed_0 \
+    --seed 0 --deterministic \
+    --preprocessing baseline \
+    --conventional_contrast_type canny \
+    --cfg-options data.workers_per_gpu=32
+```
+
+Testing loads the single `best_mIoU_iter_*.pth` in that work directory and repeats it at every sparsity. Results land in `work_dirs/testing_preprocessing_with_sparsity/`.
+
+Rebuild only the original preprocessing rows with:
+
+```bash
+python collect_rebuttal_results.py
+```
+
+That command rewrites `REBUTTAL_RESULTS.csv` from the original sweep. Run the reviewer merge in the next section afterwards if those rows should stay in the same file.
+
+### Reviewer baselines
+
+Five published methods were reimplemented on this Mask2Former + InternImage-H model. Training is dense. Testing uses the same RGB sparsity sweep and the same six evaluation sets. Code lives in [reviewer_baselines/](reviewer_baselines/) and [configs/reviewer_baselines/](configs/reviewer_baselines/). Upstream checkouts used while writing that code are in `third_party/` at the commits listed below. Their `.git` directories stay local and are not part of this repository.
+
+| Method | Train data | Initialization | Checkpoint used at test | Config |
+| --- | --- | --- | --- | --- |
+| EED | Cityscapes `train` + `train_extra`, after mild edge-enhancing diffusion | random backbone and head | the one `best_mIoU_iter_*.pth` | `configs/reviewer_baselines/eed_internimage_h.py` |
+| PASTA | GTA5 RobustNet train split, 12,403 images | `internimage_h_jointto22k_384.pth`, random head | `latest.pth` only when it points at `iter_80000.pth` | `configs/reviewer_baselines/pasta_internimage_h.py` |
+| FSDR | all 24,966 GTA5 images | same 22K backbone | same 80k rule | `configs/reviewer_baselines/fsdr_internimage_h.py` |
+| AdvStyle | all 24,966 GTA5 images | same 22K backbone | same 80k rule | `configs/reviewer_baselines/advstyle_internimage_h.py` |
+| TLDR | GTA5 RobustNet train split | same 22K backbone | same 80k rule | `configs/reviewer_baselines/tldr_internimage_h.py` |
+
+GTA5 is downloaded by `reviewer_baselines/download_gta.sh` into `/ceph/sagnihot/datasets/gta5` and converted to Cityscapes trainIds by `reviewer_baselines/prepare_gta.py`. Splits are `splits/all.txt` (24,966) and `splits/robustnet_train.txt` (12,403). Mild EED images are written to `/ceph/sagnihot/datasets/cityscapes_eed_mild` by `reviewer_baselines/run_eed.py`. The backbone file is `/ceph/sagnihot/projects/InternImage/pretrained_checkpoint/internimage_h_jointto22k_384.pth`. TLDR also needs PhotoWCT weights at `pretrained_checkpoint/photo_wct.pth` and ImageNet images as style sources. FSDR reads ImageNet images when it refreshes its spectrum mask.
+
+Launch one method and one seed directly:
+
+```bash
+METHOD=pasta NO_VALIDATE=1 sbatch --array=0-2 reviewer_baselines/train.sbatch
+METHOD=pasta sbatch --array=0-2 reviewer_baselines/test.sbatch
+```
+
+`NO_VALIDATE=1` matches the GTA runs. EED keeps Cityscapes validation, so leave `NO_VALIDATE` unset for EED. The test script skips a sparsity whose `post_validation_results.csv` already exists.
+
+The supervisor submits whatever is still missing and wakes every 10 minutes:
+
+```bash
+python reviewer_baselines/campaign.py
+# one pass:
+python reviewer_baselines/campaign.py --once
+```
+
+It will not resubmit a finished seed. A `deterministic_failure` marker in a seed directory stops that seed until the training code is newer than the marker. State is written to `work_dirs/reviewer_baselines/campaign_state.json`, which is gitignored with the rest of `work_dirs/`.
+
+After a method has all three seeds and all ten sparsities, merge it into the results table:
+
+```bash
+python collect_rebuttal_results.py --campaign reviewer
+```
+
+This replaces only rows whose `method` is `eed`, `pasta`, `fsdr`, `advstyle`, or `tldr`, and only for methods that are complete. It also writes `work_dirs/reviewer_baselines/reviewer_results.csv`.
+
+Where each method's math lives in this repo:
+
+- EED diffusion: `reviewer_baselines/run_eed.py`, adapted from `third_party/eed/`.
+- PASTA and the RobustNet color jitter and Gaussian blur: `reviewer_baselines/transforms.py`, adapted from `third_party/pasta_robustnet/datasets/pasta.py` and that repo's loader. Official settings used here are `alpha=3`, `k=2`, `beta=0.25`, applied to every full image before geometric augmentation.
+- FSDR spectrum randomization and the spectrum-label mask: `reviewer_baselines/fsdr_frequency.py` and `FSDRSegmentor` in `reviewer_baselines/segmentors.py`. InternImage-H stays 3-channel. The randomized spectrum is converted back to RGB. Spectrum learning starts after iteration 24,966.
+- AdvStyle: `AdvStyleSegmentor` in `reviewer_baselines/segmentors.py`. One ascent step on channel mean and standard deviation with `gamma=3`, then `L(x) + L(x+)`. The two views are backwarded separately because `autograd.grad` cannot go through InternImage checkpointing.
+- TLDR: `TLDRSegmentor` in `reviewer_baselines/segmentors.py` and PhotoWCT in `reviewer_baselines/photowct/`. Stylization runs on RGB in `[0, 1]`. The stylized image is then ImageNet-normalized for InternImage. Task weights are 0.5/0.5. A bad PhotoWCT factorization is rejected, and a step that still cannot stylize keeps the original image.
+
+### Papers and source repositories
+
+| Method | Paper | Code this implementation was adapted from |
+| --- | --- | --- |
+| EED | Heinert, Rottmann, Maag, and Kahl, [Reducing Texture Bias of Deep Neural Networks via Edge Enhancing Diffusion](https://ebooks.iospress.nl/doi/10.3233/FAIA240540), ECAI 2024 | [eheinert/reducing-texture-bias-of-dnns-via-eed](https://github.com/eheinert/reducing-texture-bias-of-dnns-via-eed) at `8e98d5a`, vendored in `third_party/eed` |
+| FSDR | Huang, Guan, Xiao, and Lu, [FSDR: Frequency Space Domain Randomization for Domain Generalization](https://arxiv.org/abs/2103.02370), CVPR 2021 | [jxhuang0508/FSDR](https://github.com/jxhuang0508/FSDR) at `254919b`, vendored in `third_party/fsdr` |
+| PASTA | Chattopadhyay, Sarangmath, Vijaykumar, and Hoffman, [PASTA: Proportional Amplitude Spectrum Training Augmentation for Syn-to-Real Domain Generalization](https://arxiv.org/abs/2212.00979), ICCV 2023. Open-access copy: [CVF](https://openaccess.thecvf.com/content/ICCV2023/html/Chattopadhyay_PASTA_Proportional_Amplitude_Spectrum_Training_Augmentation_for_Syn-to-Real_Domain_Generalization_ICCV_2023_paper.html) | Algorithm repository [prithv1/PASTA](https://github.com/prithv1/PASTA). The segmentation loader used here is [ksarangmath/PASTA_robustnet](https://github.com/ksarangmath/PASTA_robustnet) at `83908cc`, vendored in `third_party/pasta_robustnet`. That loader sits on [RobustNet](https://github.com/shachoi/RobustNet) ([paper](https://arxiv.org/abs/2103.15597)) |
+| AdvStyle | Zhong, Zhao, Lee, and Sebe, [Adversarial Style Augmentation for Domain Generalized Urban-Scene Segmentation](https://arxiv.org/abs/2207.04892), NeurIPS 2022 | No official segmentation repository was used. The step is the paper's procedure, implemented in `reviewer_baselines/segmentors.py` |
+| TLDR | Sunghwan Kim, Dae-hwan Kim, and Hoseong Kim, [Texture Learning Domain Randomization for Domain Generalized Segmentation](https://arxiv.org/abs/2303.11546), ICCV 2023. Open-access copy: [CVF](https://openaccess.thecvf.com/content/ICCV2023/html/Kim_Texture_Learning_Domain_Randomization_for_Domain_Generalized_Segmentation_ICCV_2023_paper.html) | [ssssshwan/TLDR](https://github.com/ssssshwan/TLDR) at `e7b1c55`, vendored in `third_party/tldr`. PhotoWCT follows the stylization used by that code and by [NVIDIA FastPhotoStyle](https://github.com/NVIDIA/FastPhotoStyle) |
 
 ## Installation
 

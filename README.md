@@ -26,6 +26,10 @@ The official implementation of
 
 [InternImage: Exploring Large-Scale Vision Foundation Models with Deformable Convolutions](https://arxiv.org/abs/2211.05778).
 
+## Robustness rebuttal
+
+The segmentation folder also contains the WACV rebuttal experiments: Mask2Former + InternImage-H trained with edge and frequency preprocessing, then compared with five reviewer baselines (EED, FSDR, PASTA, AdvStyle, TLDR) under an RGB sparsity sweep. How to launch each setting, where the code was adapted from, and the paper and repository links are in [segmentation/README.md](segmentation/README.md#robustness-rebuttal). The collected scores are in [segmentation/REBUTTAL_RESULTS.csv](segmentation/REBUTTAL_RESULTS.csv).
+
 \[[Paper](https://arxiv.org/abs/2211.05778)\]  \[[Blog in Chinese](https://zhuanlan.zhihu.com/p/610772005)\]
 
 ## Highlights

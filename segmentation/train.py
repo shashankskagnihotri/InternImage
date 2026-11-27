@@ -12,6 +12,7 @@ import math
 import os
 import os.path as osp
 import sys
+import tempfile
 import time
 import types
 import warnings
@@ -43,6 +44,9 @@ _ensure_conda_libstdcpp_preloaded()
 import mmcv
 import mmcv_custom  # noqa: F401,F403
 import mmseg_custom  # noqa: F401,F403
+import reviewer_baselines.hooks  # noqa: F401
+import reviewer_baselines.segmentors  # noqa: F401
+import reviewer_baselines.transforms  # noqa: F401
 import torch
 import torch.distributed as dist
 from mmcv.cnn.utils import revert_sync_batchnorm
@@ -156,9 +160,9 @@ def parse_args():
         '--sparsity',
         type=float,
         default=0.0,
-        help='sparsity level to apply for input preprocessing, e.g. "0.7" or "70%".')
+        help='sparsity level to apply for input preprocessing, e.g. "0.7" or "70%%".')
     parser.add_argument(
-            '--conventional-contrast-type',
+            '--conventional_contrast_type',
             type=str,
             default=None,
             choices=['canny', 'sobel', 'sobel_per_channel', 'fourier_high_pass'],
@@ -348,11 +352,24 @@ def _resolve_checkpoint_path(work_dir, checkpoint_path=None):
             raise FileNotFoundError(f'Checkpoint not found: {ckpt_path}')
         return ckpt_path
 
-    preferred = ['best_mIoU.pth', 'latest.pth']
-    for filename in preferred:
-        candidate = osp.join(work_dir, filename)
-        if osp.isfile(candidate):
-            return candidate
+    best_checkpoint = osp.join(work_dir, 'best_mIoU.pth')
+    if osp.isfile(best_checkpoint):
+        return best_checkpoint
+
+    best_iter_checkpoints = sorted(
+        osp.join(work_dir, filename)
+        for filename in os.listdir(work_dir)
+        if filename.startswith('best_mIoU_iter_') and filename.endswith('.pth'))
+    if len(best_iter_checkpoints) == 1:
+        return best_iter_checkpoints[0]
+    if len(best_iter_checkpoints) > 1:
+        raise RuntimeError(
+            f'Expected one best mIoU checkpoint in {osp.abspath(work_dir)}, '
+            f'found {len(best_iter_checkpoints)}.')
+
+    latest_checkpoint = osp.join(work_dir, 'latest.pth')
+    if osp.isfile(latest_checkpoint):
+        return latest_checkpoint
 
     pth_files = [
         osp.join(work_dir, f) for f in os.listdir(work_dir) if f.endswith('.pth')
@@ -467,6 +484,20 @@ def _evaluate_on_datasets(cfg, checkpoint_path, distributed, logger, args=None):
     eval_model.train_cfg = None
     _attach_preprocessing_hook(eval_model, cfg, logger, context='post-validation', sparsity=args.sparsity, depth=args.depth)
 
+    timing_state = {'seconds': []}
+    original_forward = eval_model.forward
+
+    def _timed_forward(self, *forward_args, **forward_kwargs):
+        torch.cuda.synchronize()
+        started = time.perf_counter()
+        try:
+            return original_forward(*forward_args, **forward_kwargs)
+        finally:
+            torch.cuda.synchronize()
+            timing_state['seconds'].append(time.perf_counter() - started)
+
+    eval_model.forward = types.MethodType(_timed_forward, eval_model)
+
     fp16_cfg = cfg.get('fp16', None)
     if fp16_cfg is not None:
         wrap_fp16_model(eval_model)
@@ -513,6 +544,7 @@ def _evaluate_on_datasets(cfg, checkpoint_path, distributed, logger, args=None):
             dist=distributed,
             shuffle=False)
 
+        timing_state['seconds'].clear()
         torch.cuda.empty_cache()
         if not distributed:
             results = single_gpu_test(
@@ -534,6 +566,30 @@ def _evaluate_on_datasets(cfg, checkpoint_path, distributed, logger, args=None):
                 efficient_test=False,
                 pre_eval=True)
 
+        local_forward_time = sum(timing_state['seconds'])
+        local_forward_count = len(timing_state['seconds'])
+        if distributed:
+            timing_totals = torch.tensor(
+                [local_forward_time, float(local_forward_count)],
+                dtype=torch.float64,
+                device=torch.cuda.current_device())
+            dist.all_reduce(timing_totals, op=dist.ReduceOp.SUM)
+            forward_time_total = float(timing_totals[0].item())
+            forward_time_count = int(timing_totals[1].item())
+        else:
+            forward_time_total = local_forward_time
+            forward_time_count = local_forward_count
+
+        if forward_time_count != len(dataset):
+            raise RuntimeError(
+                f'Post-validation `{dataset_name}` recorded '
+                f'{forward_time_count} timed forwards for {len(dataset)} samples.')
+        if not math.isfinite(forward_time_total) or forward_time_total <= 0.0:
+            raise RuntimeError(
+                f'Post-validation `{dataset_name}` produced invalid forward '
+                f'time total: {forward_time_total!r}.')
+        forward_time_mean = forward_time_total / forward_time_count
+
         if rank == 0:
             metric_dict = dataset.evaluate(results, metric=metric)
             miou = _extract_miou(metric_dict)
@@ -549,7 +605,14 @@ def _evaluate_on_datasets(cfg, checkpoint_path, distributed, logger, args=None):
                     mAcc=macc,
                     aAcc=aacc,
                     num_samples=len(dataset),
+                    forward_time_total_seconds=forward_time_total,
+                    forward_time_mean_seconds=forward_time_mean,
+                    forward_time_num_passes=forward_time_count,
                     details_json=json.dumps(metric_dict, sort_keys=True)))
+            logger.info(
+                f'Post-validation `{dataset_name}` forward timing: '
+                f'{forward_time_count} passes, {forward_time_total:.9f}s total, '
+                f'{forward_time_mean:.9f}s mean.')
 
         if distributed:
             dist.barrier()
@@ -576,6 +639,12 @@ def _evaluate_on_datasets(cfg, checkpoint_path, distributed, logger, args=None):
             acdc_aacc_mean = (
                 sum(acdc_aacc_scores) / len(acdc_aacc_scores)
                 if acdc_aacc_scores else float('nan'))
+            acdc_forward_time_total = sum(
+                row['forward_time_total_seconds'] for row in acdc_rows)
+            acdc_forward_time_count = sum(
+                row['forward_time_num_passes'] for row in acdc_rows)
+            acdc_forward_time_mean = (
+                acdc_forward_time_total / acdc_forward_time_count)
             rows.append(
                 dict(
                     dataset='acdc_4_mean',
@@ -584,9 +653,13 @@ def _evaluate_on_datasets(cfg, checkpoint_path, distributed, logger, args=None):
                     mAcc=acdc_macc_mean,
                     aAcc=acdc_aacc_mean,
                     num_samples=len(acdc_scores),
+                    forward_time_total_seconds=acdc_forward_time_total,
+                    forward_time_mean_seconds=acdc_forward_time_mean,
+                    forward_time_num_passes=acdc_forward_time_count,
                     details_json=json.dumps(
                         {row['dataset']: row['mIoU']
-                         for row in sorted(acdc_rows, key=lambda item: item['dataset'])},
+                         for row in sorted(
+                             acdc_rows, key=lambda item: item['dataset'])},
                         sort_keys=True)))
             logger.info(f'Post-validation `acdc_4_mean`: {metric}={acdc_mean:.6f}')
 
@@ -596,35 +669,63 @@ def _evaluate_on_datasets(cfg, checkpoint_path, distributed, logger, args=None):
 def _write_post_validation_csv(cfg, checkpoint_path, rows):
     timestamp = time.strftime('%Y%m%d_%H%M%S', time.localtime())
     csv_path = osp.join(cfg.work_dir, 'post_validation_results.csv')
-    file_exists = osp.isfile(csv_path)
     seed = cfg.get('seed', None)
     preprocessing = str(cfg.get('preprocessing', 'baseline'))
+    conventional_contrast_type = cfg.get('conventional_contrast_type', None)
+    depth = cfg.get('depth', None)
     sparsity = str(cfg.get('sparsity', '0'))
     fieldnames = [
         'timestamp', 'config', 'checkpoint', 'dataset', 'metric', 'mIoU',
-        'mAcc', 'aAcc', 'seed', 'preprocessing', 'sparsity', 'num_samples',
-        'details_json'
+        'mAcc', 'aAcc', 'seed', 'preprocessing',
+        'conventional_contrast_type', 'depth', 'sparsity', 'num_samples',
+        'forward_time_total_seconds', 'forward_time_mean_seconds',
+        'forward_time_num_passes', 'details_json',
+        'train_domain', 'initialization', 'reviewer_method'
     ]
-    with open(csv_path, 'a', newline='') as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        if not file_exists:
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                mode='w', newline='', dir=cfg.work_dir,
+                prefix='.post_validation_results.', suffix='.tmp',
+                delete=False) as f:
+            temporary_path = f.name
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()
-        for row in rows:
-            writer.writerow(
-                dict(
-                    timestamp=timestamp,
-                    config=cfg.filename,
-                    checkpoint=checkpoint_path,
-                    dataset=row.get('dataset'),
-                    metric=row.get('metric'),
-                    mIoU=row.get('mIoU', float('nan')),
-                    mAcc=row.get('mAcc', float('nan')),
-                    aAcc=row.get('aAcc', float('nan')),
-                    seed=seed,
-                    preprocessing=preprocessing,
-                    sparsity=sparsity,
-                    num_samples=row.get('num_samples'),
-                    details_json=row.get('details_json', '{}')))
+            for row in rows:
+                writer.writerow(
+                    dict(
+                        timestamp=timestamp,
+                        config=cfg.filename,
+                        checkpoint=checkpoint_path,
+                        dataset=row.get('dataset'),
+                        metric=row.get('metric'),
+                        mIoU=row.get('mIoU', float('nan')),
+                        mAcc=row.get('mAcc', float('nan')),
+                        aAcc=row.get('aAcc', float('nan')),
+                        seed=seed,
+                        preprocessing=preprocessing,
+                        conventional_contrast_type=conventional_contrast_type,
+                        depth=depth,
+                        sparsity=sparsity,
+                        num_samples=row.get('num_samples'),
+                        forward_time_total_seconds=row.get(
+                            'forward_time_total_seconds'),
+                        forward_time_mean_seconds=row.get(
+                            'forward_time_mean_seconds'),
+                        forward_time_num_passes=row.get(
+                            'forward_time_num_passes'),
+                        details_json=row.get('details_json', '{}'),
+                        train_domain=str(cfg.get('train_domain', '') or ''),
+                        initialization=str(cfg.get('initialization', '') or ''),
+                        reviewer_method=str(cfg.get('reviewer_method', '') or '')))
+        os.replace(temporary_path, csv_path)
+    except Exception:
+        if temporary_path is not None:
+            try:
+                os.remove(temporary_path)
+            except FileNotFoundError:
+                pass
+        raise
     return csv_path
 
 
@@ -684,6 +785,8 @@ def main():
         cfg.preprocessing = args.preprocessing
     elif cfg.get('preprocessing', None) is None:
         cfg.preprocessing = 'baseline'
+    cfg.depth = args.depth
+    cfg.sparsity = args.sparsity
 
     if args.conventional_contrast_type is not None:
         cfg.conventional_contrast_type = args.conventional_contrast_type

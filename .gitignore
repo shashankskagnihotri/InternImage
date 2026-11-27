@@ -16,3 +16,11 @@ slurm/
 *.zip
 *.pth
 data/
+
+# Local CUDA toolkit, compiler, and MMCV rebuild trees. The small scripts
+# in segmentation/ops_cuda_rebuttal/ stay tracked.
+segmentation/ops_cuda_rebuttal/toolkit_cuda_12_4/
+segmentation/ops_cuda_rebuttal/cuda-12.4/
+segmentation/ops_cuda_rebuttal/candidates/
+segmentation/ops_cuda_rebuttal/source/
+segmentation/ops_cuda_rebuttal/staging/

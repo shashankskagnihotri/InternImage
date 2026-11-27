@@ -1,19 +1,28 @@
 #!/bin/bash
 #SBATCH --job-name=training_internimage_h_mask2former_co_isolated_rebuttal
-#SBATCH --output=slurm/training_internimage_h_mask2former_co_isolated_rebuttal_%J_%j_%a.out
-#SBATCH --error=slurm/training_internimage_h_mask2former_co_isolated_rebuttal_%J_%j_%a.err
-#SBATCH --gres=gpu:1
+#SBATCH --output=slurm/wacv_rebuttal/training_internimage_h_mask2former_co_isolated_rebuttal_%J_%j_%a.out
+#SBATCH --error=slurm/wacv_rebuttal/training_internimage_h_mask2former_co_isolated_rebuttal_%J_%j_%a.err
+#SBATCH --gres=gpu:nvidia_h100_nvl:1
 #SBATCH --cpus-per-task=32
 #SBATCH --ntasks=1
 #SBATCH --nodes=1
 #SBATCH --mem=100G
-#SBATCH --time=24:00:00
+#SBATCH --time=48:00:00
 #SBATCH --partition=gpu-vram-94gb
 #SBATCH --array=0-2
 #SBATCH --mail-type=ALL
 #SBATCH --mail-user=shashank.agnihotri@uni-mannheim.de
-#SBATCH --gres-flags=enforce-binding
+#SBATCH --gres-flags=disable-binding
 
+set -eo pipefail
+cd /ceph/sagnihot/projects/InternImage/segmentation
+source /ceph/sagnihot/miniconda3/etc/profile.d/conda.sh
+conda activate internimage
+set -u
+
+python ops_cuda_rebuttal/validate_cuda_extensions.py \
+    --expected-root /ceph/sagnihot/miniconda3/envs/internimage/lib/python3.9/site-packages \
+    --expected-capability 9.0
 
 CONFIG="configs/cityscapes/mask2former_internimage_h_1024x1024_80k_mapillary2cityscapes.py"
 
@@ -29,5 +38,3 @@ python -W ignore train.py $CONFIG \
     --preprocessing ${preprocessing} \
     --depth 0 \
     --cfg-options data.workers_per_gpu=32 
-
-
