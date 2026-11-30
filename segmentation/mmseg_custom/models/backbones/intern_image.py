@@ -577,6 +577,7 @@ class InternImage(nn.Module):
                  out_indices=(0, 1, 2, 3),
                  frozen_stages=-1,
                  init_cfg=None,
+                 in_chans=3,
                  **kwargs):
         super().__init__()
         self.core_op = core_op
@@ -601,7 +602,6 @@ class InternImage(nn.Module):
         logger.info(f'res_post_norm: {res_post_norm}')
         logger.info(f'use_dcn_v4_op: {use_dcn_v4_op}')
 
-        in_chans = 3
         self.patch_embed = StemLayer(in_chans=in_chans,
                                      out_chans=channels,
                                      act_layer=act_layer,

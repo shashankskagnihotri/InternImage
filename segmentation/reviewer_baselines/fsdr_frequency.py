@@ -117,40 +117,164 @@ def histogram_match(source: torch.Tensor, reference: torch.Tensor) -> torch.Tens
     return output.detach()
 
 
+N_BANDS = 64
+N_COLORS = 3
+N_COMPONENTS = N_BANDS * N_COLORS
+
+
+def expand_band_mask(band_mask: torch.Tensor, n_bands: int = N_BANDS) -> torch.Tensor:
+    """Repeat a 64-band mask across RGB as ``index = n_bands * color + band``."""
+    if band_mask.numel() == n_bands * N_COLORS:
+        return band_mask.reshape(-1).to(dtype=torch.bool)
+    if band_mask.numel() != n_bands:
+        raise ValueError(
+            f'Expected {n_bands} or {n_bands * N_COLORS} mask entries, '
+            f'got {band_mask.numel()}.')
+    return band_mask.reshape(1, n_bands).expand(N_COLORS, n_bands).reshape(-1).to(
+        dtype=torch.bool).contiguous()
+
+
+def decompose_frequency(image: torch.Tensor, n_bands: int = N_BANDS) -> torch.Tensor:
+    """Split a normalized RGB tensor into 192 signed spatial frequency components.
+
+    ``image`` is NCHW. Component ``n_bands * color + band`` is the inverse DCT
+    of that color channel with every other band removed. Components are not
+    clipped. Summing the 64 components of one color reconstructs that channel.
+    """
+    if image.ndim != 4 or image.shape[1] != N_COLORS:
+        raise ValueError(f'Expected NCHW RGB, got {tuple(image.shape)}.')
+    spectrum = dct2(image)
+    height, width = spectrum.shape[-2:]
+    bands = radial_band_index(height, width, n_bands, image.device)
+    band_ids = torch.arange(n_bands, device=image.device).view(n_bands, 1, 1)
+    components = image.new_empty(image.shape[0], n_bands * N_COLORS, height, width)
+    for color in range(N_COLORS):
+        isolated = spectrum[:, color].unsqueeze(1) * (bands == band_ids)
+        components[:, color * n_bands:(color + 1) * n_bands] = idct2(isolated)
+    return components
+
+
+def reconstruct_rgb(components: torch.Tensor, n_bands: int = N_BANDS) -> torch.Tensor:
+    """Sum the 64 components of each color back into an RGB tensor."""
+    if components.ndim != 4 or components.shape[1] != n_bands * N_COLORS:
+        raise ValueError(
+            f'Expected {(n_bands * N_COLORS)} components, got {tuple(components.shape)}.')
+    channels = []
+    for color in range(N_COLORS):
+        channels.append(components[:, color * n_bands:(color + 1) * n_bands].sum(dim=1))
+    return torch.stack(channels, dim=1)
+
+
+def activation_vector(components: torch.Tensor) -> torch.Tensor:
+    """Mean absolute value of each input frequency component. Shape ``[192]``."""
+    if components.shape[0] != 1:
+        raise RuntimeError('Frequency activation is implemented for batch size 1.')
+    return components.detach().abs().mean(dim=(2, 3)).reshape(-1)
+
+
+def prediction_entropy_from_logits(logits: torch.Tensor) -> torch.Tensor:
+    """Mean spatial entropy of a softmax over classes. ``logits`` is NCHW."""
+    probabilities = torch.softmax(logits, dim=1).clamp_min(1e-8)
+    return (-(probabilities * probabilities.log()).sum(dim=1)).mean()
+
+
+def spectrum_learning_mask(activations: torch.Tensor,
+                           entropies: torch.Tensor,
+                           portion: float = 0.5) -> torch.Tensor:
+    """Binary ``I_SL`` from Huang et al. Section 3.4.
+
+    ``activations`` is ``[B, 192]`` and ``entropies`` is ``[B]``. The published
+    ranking value is ``sum_b (-A^b E^b)``. The top ``portion`` of those values
+    are the domain-invariant components.
+    """
+    if activations.ndim != 2:
+        raise ValueError(f'Expected activation matrix [B, 192], got {tuple(activations.shape)}.')
+    if entropies.shape != (activations.shape[0],):
+        raise ValueError(
+            f'Entropy batch {tuple(entropies.shape)} does not match '
+            f'{activations.shape[0]} reference images.')
+    scores = (-activations * entropies.reshape(-1, 1).to(activations.dtype)).sum(dim=0)
+    keep = max(1, int(round(float(portion) * scores.numel())))
+    chosen = torch.topk(scores, keep).indices
+    mask = torch.zeros(scores.numel(), dtype=torch.bool, device=scores.device)
+    mask[chosen] = True
+    return mask
+
+
+def spectrum_learning_enabled(train_iter: int, start_iter: int = 24966) -> bool:
+    """``L_SL`` is off during the first source epoch and on afterwards."""
+    return int(train_iter) >= int(start_iter)
+
+
+def expand_rgb_projection(weight: torch.Tensor, n_bands: int = N_BANDS) -> torch.Tensor:
+    """Repeat RGB conv weights across the 64 bands of each color. No 1/64 scale."""
+    if weight.ndim != 4 or weight.shape[1] != N_COLORS:
+        raise ValueError(f'Expected an RGB projection, got {tuple(weight.shape)}.')
+    expanded = weight.new_empty(
+        weight.shape[0], n_bands * N_COLORS, weight.shape[2], weight.shape[3])
+    for color in range(N_COLORS):
+        expanded[:, color * n_bands:(color + 1) * n_bands] = weight[:, color:color + 1]
+    return expanded
+
+
+def install_frequency_stem(backbone, n_bands: int = N_BANDS) -> None:
+    """Replace a 3-channel stem projection with the repeated 192-channel one."""
+    conv = backbone.patch_embed.conv1
+    components = n_bands * N_COLORS
+    if conv.in_channels == components:
+        return
+    if conv.in_channels != N_COLORS:
+        raise RuntimeError(
+            f'Cannot expand a stem with {conv.in_channels} input channels.')
+    expanded = torch.nn.Conv2d(
+        components,
+        conv.out_channels,
+        kernel_size=conv.kernel_size,
+        stride=conv.stride,
+        padding=conv.padding,
+        bias=conv.bias is not None)
+    with torch.no_grad():
+        expanded.weight.copy_(expand_rgb_projection(conv.weight.data, n_bands))
+        if conv.bias is not None:
+            expanded.bias.copy_(conv.bias.data)
+    expanded = expanded.to(device=conv.weight.device, dtype=conv.weight.dtype)
+    backbone.patch_embed.conv1 = expanded
+
+
 def randomize_variant_bands(source_01: torch.Tensor,
                             reference_01: torch.Tensor,
                             invariant_bands: torch.Tensor) -> torch.Tensor:
-    """Histogram-match variant DCT bands of ``source_01`` to ``reference_01``.
+    """Histogram-match variant DCT coefficients, then return to RGB.
 
     Both images are NCHW in ``[0, 1]``. ``invariant_bands`` is a bool vector of
-    length 64. Invariant coefficients are copied unchanged. The returned image
-    is detached.
+    length 64 (shared by all colors) or 192 (``64 * color + band``). Invariant
+    coefficients are copied unchanged. The returned image is detached.
     """
     if source_01.shape != reference_01.shape:
         raise ValueError(
             f'FSDR source and reference shapes differ: {tuple(source_01.shape)} '
             f'vs {tuple(reference_01.shape)}.')
+    if source_01.shape[0] != 1 or source_01.shape[1] != N_COLORS:
+        raise RuntimeError('FSDR randomization is implemented for one RGB image.')
+    mask = expand_band_mask(invariant_bands)
     source_spectrum = dct2(source_01)
     reference_spectrum = dct2(reference_01)
     bands = radial_band_index(
         source_spectrum.shape[-2], source_spectrum.shape[-1],
-        int(invariant_bands.numel()), source_spectrum.device)
-    if source_spectrum.shape[0] != 1:
-        raise RuntimeError('FSDR randomization is implemented for batch size 1.')
+        N_BANDS, source_spectrum.device)
     randomized = source_spectrum.clone()
-    n_bands = int(invariant_bands.numel())
-    for band in range(n_bands):
-        if bool(invariant_bands[band].item()):
+    for index in range(mask.numel()):
+        if bool(mask[index].item()):
             continue
+        color = index // N_BANDS
+        band = index % N_BANDS
         location = bands == band
         if not bool(location.any()):
             continue
-        for channel in range(source_spectrum.shape[1]):
-            matched = histogram_match(
-                source_spectrum[0, channel][location],
-                reference_spectrum[0, channel][location])
-            randomized[0, channel][location] = matched.to(
-                dtype=randomized.dtype).reshape(-1)
+        matched = histogram_match(
+            source_spectrum[0, color][location],
+            reference_spectrum[0, color][location])
+        randomized[0, color][location] = matched.to(dtype=randomized.dtype).reshape(-1)
     spatial = idct2(randomized)
     if not torch.isfinite(spatial).all():
         raise RuntimeError('FSDR inverse DCT produced a non-finite image.')

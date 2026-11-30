@@ -109,11 +109,18 @@ python collect_rebuttal_results.py --campaign reviewer
 
 This replaces only rows whose `method` is `eed`, `pasta`, `fsdr`, `advstyle`, or `tldr`, and only for methods that are complete. It also writes `work_dirs/reviewer_baselines/reviewer_results.csv`.
 
+The corrected 192-component FSDR campaign is separate and does not call that collector. It writes `CORRECTED_REBUTTAL_RESULTS.csv` from `collect_corrected_fsdr.py` and never changes `REBUTTAL_RESULTS.csv`.
+
+```bash
+python reviewer_baselines/fsdr_corrected_campaign.py
+python collect_corrected_fsdr.py
+```
+
 Where each method's math lives in this repo:
 
 - EED diffusion: `reviewer_baselines/run_eed.py`, adapted from `third_party/eed/`.
 - PASTA and the RobustNet color jitter and Gaussian blur: `reviewer_baselines/transforms.py`, adapted from `third_party/pasta_robustnet/datasets/pasta.py` and that repo's loader. Official settings used here are `alpha=3`, `k=2`, `beta=0.25`, applied to every full image before geometric augmentation.
-- FSDR spectrum randomization and the spectrum-label mask: `reviewer_baselines/fsdr_frequency.py` and `FSDRSegmentor` in `reviewer_baselines/segmentors.py`. InternImage-H stays 3-channel. The randomized spectrum is converted back to RGB. Spectrum learning starts after iteration 24,966.
+- FSDR spectrum randomization and the spectrum-label mask: `reviewer_baselines/fsdr_frequency.py` and `FSDRSegmentor` in `reviewer_baselines/segmentors.py`. The corrected model decomposes each normalized RGB image into 192 spatial frequency components (64 bands for each of the three colors) and expands only the ImageNet-22K input projection to 192 channels by repeating each RGB filter across that color's 64 bands. Spectrum analysis keeps the fixed middle-band mask. Spectrum learning ranks `sum(-A E)` over those 192 components, with `p=0.5`, and starts after iteration 24,966. Histogram matching stays in the `[0, 1]` image and is not used at inference. The corrected runs live under `work_dirs/reviewer_baselines_corrected/fsdr/` and are supervised by `reviewer_baselines/fsdr_corrected_campaign.py`. The earlier 3-channel FSDR checkpoints are left in place.
 - AdvStyle: `AdvStyleSegmentor` in `reviewer_baselines/segmentors.py`. One ascent step on channel mean and standard deviation with `gamma=3`, then `L(x) + L(x+)`. The two views are backwarded separately because `autograd.grad` cannot go through InternImage checkpointing.
 - TLDR: `TLDRSegmentor` in `reviewer_baselines/segmentors.py` and PhotoWCT in `reviewer_baselines/photowct/`. Stylization runs on RGB in `[0, 1]`. The stylized image is then ImageNet-normalized for InternImage. Task weights are 0.5/0.5. A bad PhotoWCT factorization is rejected, and a step that still cannot stylize keeps the original image.
 

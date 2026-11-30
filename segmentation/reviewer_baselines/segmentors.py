@@ -22,9 +22,15 @@ from mmseg_custom.models.segmentors.encoder_decoder_mask2former import (
     EncoderDecoderMask2Former,
 )
 from reviewer_baselines.fsdr_frequency import (
-    band_energy,
+    activation_vector,
+    decompose_frequency,
+    expand_band_mask,
+    install_frequency_stem,
     invariant_band_mask,
+    prediction_entropy_from_logits,
     randomize_variant_bands,
+    spectrum_learning_enabled,
+    spectrum_learning_mask,
     verify_dct_roundtrip,
 )
 from reviewer_baselines.imagenet_index import list_images
@@ -151,21 +157,22 @@ class AdvStyleSegmentor(_MultiViewSegmentor):
 
 @SEGMENTORS.register_module()
 class FSDRSegmentor(_MultiViewSegmentor):
-    """Full FSDR: spectrum analysis plus spectrum learning, back in RGB.
+    """Full FSDR on a 192-channel InternImage-H stem.
 
-    InternImage-H stays a 3-channel network. The 192-channel spectrum stem is
-    not used. Domain-variant DCT bands are histogram-matched to an ImageNet
-    reference and inverse-transformed before the backbone.
+    Each RGB channel is split into the same 64 non-overlapping DCT bands and
+    inverse-transformed. That gives 192 signed spatial components ordered as
+    ``64 * color + band``. Histogram matching stays in the ``[0, 1]`` image.
+    InternImage normalization is applied after that match, and the normalized
+    tensor is decomposed immediately before the backbone. The same conversion
+    is used at inference, without a reference match.
 
-    ``I^SA`` is fixed from Figure 2: radial centers in ``[0.04, 0.64)`` are
-    domain-invariant. ``I^SL`` follows the prose in Section 3.4, not the
-    typeset minus in the rank-select formula: a band's score is its DCT energy
-    divided by the reference image's prediction entropy, and the top ``p``
-    fraction is kept. ``p=0.5`` because the paper only says the result is
-    stable from 1/6 to 5/6. With a 3-channel network the per-band activation
-    is the mean absolute DCT coefficient, and the entropy is one forward of
-    the reference image. Spectrum learning is off for the first
-    ``sl_start_iter`` iterations, one pass over the 24,966 GTA images.
+    ``I^SA`` is the fixed mask from Huang et al.: radial centers in
+    ``[0.04, 0.64)`` are domain-invariant, repeated across the three colors.
+    ``I^SL`` is the Section 3.4 mask ``RS(sum_b (-A^b E^b); p)`` with
+    ``p=0.5``. ``A`` is the mean absolute value of each of the 192 input
+    components and ``E`` is that reference image's prediction entropy.
+    Spectrum learning is off for the first ``sl_start_iter`` iterations, one
+    pass over the 24,966 GTA images.
     """
 
     def __init__(self,
@@ -180,16 +187,54 @@ class FSDRSegmentor(_MultiViewSegmentor):
         super().__init__(backbone, decode_head, **kwargs)
         verify_dct_roundtrip()
         self.n_bands = int(n_bands)
+        self.n_components = self.n_bands * 3
         self.sl_portion = float(sl_portion)
         self.sl_batch = int(sl_batch)
         self.sl_start_iter = int(sl_start_iter)
+        if self.backbone.patch_embed.conv1.in_channels != self.n_components:
+            raise RuntimeError(
+                'FSDR InternImage must be built with '
+                f'in_chans={self.n_components}.')
+        self._fsdr_stem_ready = False
         self.imagenet_paths = list_images(imagenet_root)
         self.register_buffer(
             'sa_invariant',
-            invariant_band_mask(self.n_bands),
+            expand_band_mask(invariant_band_mask(self.n_bands)),
             persistent=False)
         self.sl_invariant = None
         self._cycle_paths = None
+
+    def init_weights(self):
+        """Load the 3-channel 22K stem, then repeat it across 192 components."""
+        if self._fsdr_stem_ready:
+            super().init_weights()
+            return
+        conv = self.backbone.patch_embed.conv1
+        if conv.in_channels != 3:
+            replacement = torch.nn.Conv2d(
+                3,
+                conv.out_channels,
+                kernel_size=conv.kernel_size,
+                stride=conv.stride,
+                padding=conv.padding,
+                bias=conv.bias is not None)
+            replacement = replacement.to(
+                device=conv.weight.device, dtype=conv.weight.dtype)
+            self.backbone.patch_embed.conv1 = replacement
+        super().init_weights()
+        install_frequency_stem(self.backbone, self.n_bands)
+        if self.backbone.patch_embed.conv1.in_channels != self.n_components:
+            raise RuntimeError('FSDR stem was not expanded to 192 channels.')
+        self._fsdr_stem_ready = True
+
+    def extract_feat(self, img):
+        channels = int(img.shape[1])
+        if channels == 3:
+            img = decompose_frequency(img, self.n_bands)
+        elif channels != self.n_components:
+            raise RuntimeError(
+                f'FSDR expected 3 or {self.n_components} channels, got {channels}.')
+        return super().extract_feat(img)
 
     def _load_reference(self, path, height, width, device):
         with Image.open(path) as handle:
@@ -197,29 +242,33 @@ class FSDRSegmentor(_MultiViewSegmentor):
         array = torch.from_numpy(np.array(image)).permute(2, 0, 1).float() / 255.0
         return array.unsqueeze(0).to(device)
 
-    def _prediction_entropy(self, image, img_metas):
-        with torch.no_grad():
-            scores = self.encode_decode(image, img_metas)
-            probabilities = torch.softmax(scores, dim=1).clamp_min(1e-8)
-            return float((-(probabilities * probabilities.log()).sum(1).mean()).item())
-
     def _update_spectrum_mask(self, paths, height, width, device, img_metas):
-        scores = torch.zeros(self.n_bands, device=device)
-        for path in paths:
-            reference_01 = self._load_reference(path, height, width, device)
-            reference = self.normalize(reference_01)
-            entropy = self._prediction_entropy(reference, img_metas)
-            energy = band_energy(reference_01, self.n_bands)
-            scores = scores + energy / (entropy + 1e-6)
-        keep = max(1, int(round(self.sl_portion * self.n_bands)))
-        chosen = torch.topk(scores, keep).indices
-        mask = torch.zeros(self.n_bands, dtype=torch.bool, device=device)
-        mask[chosen] = True
-        self.sl_invariant = mask
-        return int(mask.sum().item())
+        """Rank 192 components from reference forwards. Weights stay fixed."""
+        activations = []
+        entropies = []
+        was_training = self.training
+        self.eval()
+        try:
+            with torch.no_grad():
+                for path in paths:
+                    reference_01 = self._load_reference(path, height, width, device)
+                    components = decompose_frequency(
+                        self.normalize(reference_01), self.n_bands)
+                    logits = self.encode_decode(components, img_metas)
+                    entropies.append(prediction_entropy_from_logits(logits))
+                    activations.append(activation_vector(components))
+                mask = spectrum_learning_mask(
+                    torch.stack(activations, dim=0),
+                    torch.stack(entropies, dim=0),
+                    self.sl_portion)
+        finally:
+            self.train(was_training)
+        self.zero_grad(set_to_none=True)
+        self.sl_invariant = mask.detach()
+        return int(self.sl_invariant.sum().item())
 
     def _sl_reference_path(self, height, width, device, img_metas):
-        if self.train_iter < self.sl_start_iter:
+        if not spectrum_learning_enabled(self.train_iter, self.sl_start_iter):
             return None
         position = (self.train_iter - self.sl_start_iter) % self.sl_batch
         if position == 0 or self._cycle_paths is None or self.sl_invariant is None:
@@ -237,24 +286,31 @@ class FSDRSegmentor(_MultiViewSegmentor):
         height, width = image.shape[-2:]
         device = image.device
         source_01 = self.denormalize(image).detach()
+        sl_path = self._sl_reference_path(
+            height, width, device, batch['img_metas'])
         sa_path = self.imagenet_paths[int(np.random.randint(len(self.imagenet_paths)))]
         sa_reference = self._load_reference(sa_path, height, width, device)
         sa_image = self.normalize(randomize_variant_bands(
-            source_01, sa_reference, self.sa_invariant.to(device)))
+            source_01, sa_reference, self.sa_invariant))
+        self.zero_grad(set_to_none=True)
         loss, logs = self.segmentation_loss(image, batch)
+        if not torch.isfinite(loss):
+            raise RuntimeError('FSDR original loss is not finite.')
         loss.backward()
         loss_sa, logs_sa = self.segmentation_loss(sa_image, batch)
+        if not torch.isfinite(loss_sa):
+            raise RuntimeError('FSDR spectrum-analysis loss is not finite.')
         loss_sa.backward()
         output = _as_floats(logs, 'orig_')
         output.update(_as_floats(logs_sa, 'sa_'))
         output['loss'] = output['orig_loss'] + output['sa_loss']
-        sl_path = self._sl_reference_path(
-            height, width, device, batch['img_metas'])
         if sl_path is not None:
             sl_reference = self._load_reference(sl_path, height, width, device)
             sl_image = self.normalize(randomize_variant_bands(
-                source_01, sl_reference, self.sl_invariant.to(device)))
+                source_01, sl_reference, self.sl_invariant))
             loss_sl, logs_sl = self.segmentation_loss(sl_image, batch)
+            if not torch.isfinite(loss_sl):
+                raise RuntimeError('FSDR spectrum-learning loss is not finite.')
             loss_sl.backward()
             output.update(_as_floats(logs_sl, 'sl_'))
             output['loss'] += output['sl_loss']

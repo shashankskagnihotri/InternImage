@@ -5,7 +5,7 @@ load_from = None
 preprocessing = 'baseline'
 reviewer_method = 'fsdr'
 train_domain = 'gta5'
-initialization = 'internimage_h_22k'
+initialization = 'internimage_h_22k_192fc'
 crop_size = (1024, 1024)
 img_norm_cfg = dict(
     mean=[123.675, 116.28, 103.53], std=[58.395, 57.12, 57.375], to_rgb=True)
@@ -26,10 +26,12 @@ model = dict(
     sl_portion=0.5,
     sl_batch=4,
     sl_start_iter=24966,
-    backbone=dict(init_cfg=dict(
-        _delete_=True,
-        type='Pretrained',
-        checkpoint='/ceph/sagnihot/projects/InternImage/pretrained_checkpoint/internimage_h_jointto22k_384.pth')))
+    backbone=dict(
+        in_chans=192,
+        init_cfg=dict(
+            _delete_=True,
+            type='Pretrained',
+            checkpoint='/ceph/sagnihot/projects/InternImage/pretrained_checkpoint/internimage_h_jointto22k_384.pth')))
 optimizer_config = dict(
     _delete_=True,
     type='SequentialStepHook',
